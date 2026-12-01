@@ -5,11 +5,14 @@
 
 use aes_gcm::aead::{Aead, KeyInit};
 use aes_gcm::{Aes256Gcm, Nonce};
-use argon2::{Argon2, Algorithm, Params, Version};
+use argon2::{Algorithm, Argon2, Params, Version};
 use rand::RngCore;
 use std::collections::HashMap;
 use std::fs;
 use std::path::PathBuf;
+
+/// Forward and reverse whistledown mapping tables.
+pub type VaultMaps = (HashMap<String, String>, HashMap<String, String>);
 
 /// Salt length in bytes.
 const SALT_LEN: usize = 16;
@@ -20,6 +23,7 @@ const NONCE_LEN: usize = 12;
 pub struct Vault {
     path: PathBuf,
     key: [u8; 32],
+    kdf_salt: [u8; SALT_LEN],
 }
 
 /// Vault data format: salt(16) + nonce(12) + ciphertext(variable).
@@ -27,7 +31,7 @@ impl Vault {
     /// Create a new vault with a password-derived key.
     pub fn new(path: PathBuf, password: &str) -> Self {
         // Read existing salt or generate new one
-        let salt = if path.exists() {
+        let kdf_salt = if path.exists() {
             if let Ok(data) = fs::read(&path) {
                 if data.len() >= SALT_LEN {
                     let mut s = [0u8; SALT_LEN];
@@ -43,36 +47,64 @@ impl Vault {
             generate_salt()
         };
 
-        let key = derive_key(password, &salt);
-        Self { path, key }
+        let key = derive_key(password, &kdf_salt);
+        Self {
+            path,
+            key,
+            kdf_salt,
+        }
     }
 
     /// Create a vault with a raw key (for testing / machine-generated keys).
     pub fn with_key(path: PathBuf, key: [u8; 32]) -> Self {
-        Self { path, key }
+        let kdf_salt = if path.exists() {
+            fs::read(&path)
+                .ok()
+                .filter(|d| d.len() >= SALT_LEN)
+                .map(|d| {
+                    let mut s = [0u8; SALT_LEN];
+                    s.copy_from_slice(&d[..SALT_LEN]);
+                    s
+                })
+                .unwrap_or_else(generate_salt)
+        } else {
+            generate_salt()
+        };
+        Self {
+            path,
+            key,
+            kdf_salt,
+        }
     }
 
     /// Save mappings to encrypted file.
-    pub fn save(&self, forward: &HashMap<String, String>, reverse: &HashMap<String, String>) -> Result<(), VaultError> {
-        let data = VaultData { forward: forward.clone(), reverse: reverse.clone() };
+    pub fn save(
+        &self,
+        forward: &HashMap<String, String>,
+        reverse: &HashMap<String, String>,
+    ) -> Result<(), VaultError> {
+        let data = VaultData {
+            forward: forward.clone(),
+            reverse: reverse.clone(),
+        };
         let json = serde_json::to_vec(&data).map_err(|e| VaultError::Serialize(e.to_string()))?;
 
-        let mut salt = [0u8; SALT_LEN];
         let mut nonce_bytes = [0u8; NONCE_LEN];
-        rand::thread_rng().fill_bytes(&mut salt);
         rand::thread_rng().fill_bytes(&mut nonce_bytes);
 
-        // Re-derive key with new salt
-        let key = derive_key_raw(&self.key, &salt);
-        let cipher = Aes256Gcm::new_from_slice(&key)
-            .map_err(|e| VaultError::Crypto(e.to_string()))?;
+        // Bind encryption key to the vault's persistent KDF salt so fresh Vault::new() instances
+        // derive the exact same master key from password + stored salt, while nonce stays fresh per save.
+        let key = derive_key_raw(&self.key, &self.kdf_salt);
+        let cipher =
+            Aes256Gcm::new_from_slice(&key).map_err(|e| VaultError::Crypto(e.to_string()))?;
         let nonce = Nonce::from_slice(&nonce_bytes);
-        let ciphertext = cipher.encrypt(nonce, json.as_ref())
+        let ciphertext = cipher
+            .encrypt(nonce, json.as_ref())
             .map_err(|e| VaultError::Crypto(e.to_string()))?;
 
         // Write: salt + nonce + ciphertext
         let mut output = Vec::with_capacity(SALT_LEN + NONCE_LEN + ciphertext.len());
-        output.extend_from_slice(&salt);
+        output.extend_from_slice(&self.kdf_salt);
         output.extend_from_slice(&nonce_bytes);
         output.extend_from_slice(&ciphertext);
 
@@ -86,7 +118,7 @@ impl Vault {
     }
 
     /// Load mappings from encrypted file.
-    pub fn load(&self) -> Result<(HashMap<String, String>, HashMap<String, String>), VaultError> {
+    pub fn load(&self) -> Result<VaultMaps, VaultError> {
         if !self.path.exists() {
             return Ok((HashMap::new(), HashMap::new()));
         }
@@ -101,14 +133,15 @@ impl Vault {
         let ciphertext = &data[SALT_LEN + NONCE_LEN..];
 
         let key = derive_key_raw(&self.key, salt);
-        let cipher = Aes256Gcm::new_from_slice(&key)
-            .map_err(|e| VaultError::Crypto(e.to_string()))?;
+        let cipher =
+            Aes256Gcm::new_from_slice(&key).map_err(|e| VaultError::Crypto(e.to_string()))?;
         let nonce = Nonce::from_slice(nonce_bytes);
-        let plaintext = cipher.decrypt(nonce, ciphertext)
+        let plaintext = cipher
+            .decrypt(nonce, ciphertext)
             .map_err(|_| VaultError::Crypto("Decryption failed (wrong password?)".into()))?;
 
-        let vault_data: VaultData = serde_json::from_slice(&plaintext)
-            .map_err(|e| VaultError::Serialize(e.to_string()))?;
+        let vault_data: VaultData =
+            serde_json::from_slice(&plaintext).map_err(|e| VaultError::Serialize(e.to_string()))?;
 
         Ok((vault_data.forward, vault_data.reverse))
     }
@@ -163,22 +196,24 @@ fn generate_salt() -> [u8; SALT_LEN] {
 /// Derive a 256-bit key from password + salt using Argon2id.
 fn derive_key(password: &str, salt: &[u8]) -> [u8; 32] {
     let params = Params::new(
-        19456,  // 19 MiB memory
-        2,      // 2 iterations
-        1,      // 1 degree of parallelism
+        19456, // 19 MiB memory
+        2,     // 2 iterations
+        1,     // 1 degree of parallelism
         Some(32),
-    ).expect("Invalid Argon2 params");
+    )
+    .expect("Invalid Argon2 params");
 
     let argon2 = Argon2::new(Algorithm::Argon2id, Version::V0x13, params);
     let mut key = [0u8; 32];
-    argon2.hash_password_into(password.as_bytes(), salt, &mut key)
+    argon2
+        .hash_password_into(password.as_bytes(), salt, &mut key)
         .expect("Argon2 key derivation failed");
     key
 }
 
 /// Derive encryption key from master key + per-file salt (simple HKDF-like).
 fn derive_key_raw(master: &[u8; 32], salt: &[u8]) -> [u8; 32] {
-    use sha2::{Sha256, Digest};
+    use sha2::{Digest, Sha256};
     let mut hasher = Sha256::new();
     hasher.update(master);
     hasher.update(salt);
@@ -275,6 +310,30 @@ mod tests {
         let vault2 = Vault::with_key(path.clone(), key);
         let (loaded, _) = vault2.load().unwrap();
         assert_eq!(loaded.get("data").unwrap(), "token");
+
+        let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn vault_roundtrip_fresh_instance_after_save() {
+        let path = temp_vault_path("fresh-instance");
+        let _ = fs::remove_file(&path);
+
+        let mut forward = HashMap::new();
+        forward.insert("user@test.com".into(), "[[EMAIL_1]]".into());
+        let mut reverse = HashMap::new();
+        reverse.insert("[[EMAIL_1]]".into(), "user@test.com".into());
+
+        {
+            let vault1 = Vault::new(path.clone(), "persist-pass");
+            vault1.save(&forward, &reverse).unwrap();
+        }
+
+        // Brand-new Vault::new() after save must derive the same master key and decrypt.
+        let vault2 = Vault::new(path.clone(), "persist-pass");
+        let (loaded_fwd, loaded_rev) = vault2.load().unwrap();
+        assert_eq!(loaded_fwd, forward);
+        assert_eq!(loaded_rev, reverse);
 
         let _ = fs::remove_file(&path);
     }

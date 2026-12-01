@@ -31,7 +31,7 @@ impl FilterLogLevel {
     }
 }
 
-#[derive(Debug, Clone, serde::Deserialize)]
+#[derive(Debug, Clone, serde::Deserialize, serde::Serialize)]
 pub struct CustomPatternDef {
     pub pattern: String,
     pub replacement: String,
@@ -46,7 +46,7 @@ fn default_score() -> f32 {
     0.8
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Deserialize, serde::Serialize)]
 #[serde(rename_all = "lowercase")]
 pub enum CustomAction {
     #[default]
@@ -62,7 +62,7 @@ pub struct WhistledownPatternDef {
     pub entity_type: String,
 }
 
-#[derive(Debug, Clone, Default, serde::Deserialize)]
+#[derive(Debug, Clone, Default, serde::Deserialize, serde::Serialize)]
 pub struct PatternsConfig {
     #[serde(default)]
     pub pattern: Vec<CustomPatternDef>,
@@ -121,6 +121,7 @@ impl PatternsConfig {
 pub enum ProviderType {
     Claude,
     Openai,
+    Gemini,
     Compatible,
 }
 
@@ -129,6 +130,7 @@ impl ProviderType {
         match self {
             Self::Claude => "claude",
             Self::Openai => "openai",
+            Self::Gemini => "gemini",
             Self::Compatible => "compatible",
         }
     }
@@ -150,6 +152,9 @@ struct ProvidersFile {
     providers: BTreeMap<String, ProviderDefinition>,
 }
 
+/// Default max request body / WS frame size: 16 MiB.
+pub const DEFAULT_MAX_BODY_BYTES: usize = 16 * 1024 * 1024;
+
 #[derive(Debug, Clone)]
 pub struct Config {
     pub provider_name: String,
@@ -168,6 +173,8 @@ pub struct Config {
     pub web_port: u16,
     /// When true, use HTTP/1.1 only to upstream (often more stable for SSE through nginx relays).
     pub http1_only: bool,
+    /// Maximum incoming request body / WebSocket message size in bytes.
+    pub max_body_bytes: usize,
 }
 
 #[derive(Debug, Clone)]
@@ -182,6 +189,8 @@ pub struct RuntimeConfig {
     pub sensitivity: String,
     pub dry_run: bool,
     pub web_port: u16,
+    pub web_token: Option<String>,
+    pub max_body_bytes: usize,
     pub providers_path: String,
 }
 
@@ -222,6 +231,8 @@ impl RuntimeConfig {
             sensitivity: defaults.sensitivity,
             dry_run: defaults.dry_run,
             web_port: defaults.web_port,
+            web_token: defaults.web_token,
+            max_body_bytes: defaults.max_body_bytes,
             providers_path: providers_path.to_string_lossy().to_string(),
         })
     }
@@ -266,7 +277,9 @@ struct GlobalConfig {
     sensitivity: String,
     dry_run: bool,
     web_port: u16,
+    web_token: Option<String>,
     http1_only: bool,
+    max_body_bytes: usize,
 }
 
 impl GlobalConfig {
@@ -305,9 +318,18 @@ impl GlobalConfig {
             .ok()
             .and_then(|s| s.parse().ok())
             .unwrap_or(8433);
+        let web_token = env::var("MASKFORAI_WEB_TOKEN")
+            .ok()
+            .map(|v| v.trim().to_string())
+            .filter(|v| !v.is_empty());
         let http1_only = env::var("MASKFORAI_HTTP1_ONLY")
             .map(|v| matches!(v.to_lowercase().as_str(), "1" | "true" | "yes"))
             .unwrap_or(false);
+        let max_body_bytes: usize = env::var("MASKFORAI_MAX_BODY_BYTES")
+            .ok()
+            .and_then(|s| s.parse().ok())
+            .filter(|&n| n > 0)
+            .unwrap_or(DEFAULT_MAX_BODY_BYTES);
         let custom_patterns = PatternsConfig::load();
         let mut all_allowlist = allowlist;
         all_allowlist.extend(custom_patterns.allowlist.clone());
@@ -325,7 +347,9 @@ impl GlobalConfig {
             sensitivity,
             dry_run,
             web_port,
+            web_token,
             http1_only,
+            max_body_bytes,
         }
     }
 
@@ -373,6 +397,7 @@ impl GlobalConfig {
             dry_run: self.dry_run,
             web_port: self.web_port,
             http1_only: self.http1_only,
+            max_body_bytes: self.max_body_bytes,
         }
     }
 }
@@ -442,15 +467,25 @@ upstream_url = "https://api.anthropic.com"
 type = "openai"
 port = 8434
 upstream_url = "https://api.openai.com/v1"
+
+[providers.gemini]
+type = "gemini"
+port = 8435
+upstream_url = "https://generativelanguage.googleapis.com"
 "#;
 
         let parsed: ProvidersFile = toml::from_str(content).unwrap();
-        assert_eq!(parsed.providers.len(), 2);
+        assert_eq!(parsed.providers.len(), 3);
         assert_eq!(
             parsed.providers.get("claude").unwrap().provider_type,
             ProviderType::Claude
         );
         assert_eq!(parsed.providers.get("openai").unwrap().port, 8434);
+        assert_eq!(
+            parsed.providers.get("gemini").unwrap().provider_type,
+            ProviderType::Gemini
+        );
+        assert_eq!(parsed.providers.get("gemini").unwrap().port, 8435);
     }
 
     #[test]
@@ -472,6 +507,7 @@ upstream_url = "https://api.openai.com/v1"
                 dry_run: false,
                 web_port: 8433,
                 http1_only: false,
+                max_body_bytes: DEFAULT_MAX_BODY_BYTES,
             },
             Config {
                 provider_name: "openai".into(),
@@ -489,6 +525,7 @@ upstream_url = "https://api.openai.com/v1"
                 dry_run: false,
                 web_port: 8433,
                 http1_only: false,
+                max_body_bytes: DEFAULT_MAX_BODY_BYTES,
             },
         ];
 

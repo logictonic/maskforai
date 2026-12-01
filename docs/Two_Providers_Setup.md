@@ -60,7 +60,7 @@ upstream_url = "https://api.example-relay.example/openai"
 
 Rules:
 
-- **`type`**: `claude` or `openai` (controls which request paths are masked and how).
+- **`type`**: `claude`, `openai`, `gemini`, or `compatible` (controls which request paths are masked and how; see [AGY_Setup.md](AGY_Setup.md) for Antigravity / Gemini).
 - **`upstream_url`**: no trailing slash (MaskForAI appends the incoming path, e.g. `/v1/messages`, `/responses`).
 - **Ports must differ** from each other and from the Web UI port (`MASKFORAI_WEB_PORT`, default `8433`).
 

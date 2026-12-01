@@ -239,7 +239,10 @@ function showTab(name){
 }
 
 async function api(path,opts){
-  const r=await fetch(API+path,{headers:{'Content-Type':'application/json'},...opts});
+  const tok=sessionStorage.getItem('maskforai_web_token')||'';
+  const hdrs={'Content-Type':'application/json'};
+  if(tok)hdrs['Authorization']='Bearer '+tok;
+  const r=await fetch(API+path,{...opts,headers:{...hdrs,...(opts&&opts.headers||{})}});
   return r.json();
 }
 
@@ -268,7 +271,7 @@ async function loadStats(){
     const entries=Object.entries(s.masks_by_type||{}).sort((a,b)=>b[1]-a[1]);
     if(entries.length){
       mte.style.display='none';
-      mt.innerHTML=entries.map(([k,v])=>`<span class="chip chip-mask">${k}: ${v}</span>`).join('');
+      mt.innerHTML=entries.map(([k,v])=>`<span class="chip chip-mask">${esc(String(k))}: ${esc(String(v))}</span>`).join('');
     }else{
       mte.style.display='block';mt.innerHTML='';
     }
@@ -314,11 +317,11 @@ function renderProviders(statsByProvider){
       <td>${esc(p.name)}${p.legacy?' <span class="chip">legacy</span>':''}</td>
       <td>${esc(p.provider_type)}</td>
       <td class="mono">${esc(p.bind)}</td>
-      <td class="mono">${p.port}</td>
+      <td class="mono">${esc(String(p.port))}</td>
       <td class="mono" style="max-width:360px;overflow:hidden;text-overflow:ellipsis">${esc(p.upstream_url)}</td>
-      <td>${st.requests_total||0}</td>
-      <td>${st.requests_masked||0}</td>
-      <td>${st.requests_blocked||0}</td>
+      <td>${esc(String(st.requests_total||0))}</td>
+      <td>${esc(String(st.requests_masked||0))}</td>
+      <td>${esc(String(st.requests_blocked||0))}</td>
     </tr>`;
   }).join('');
 }
@@ -345,9 +348,9 @@ async function loadPatterns(){
   body.innerHTML=r.patterns.map((p,i)=>`<tr>
     <td style="font-family:monospace;font-size:12px;max-width:300px;overflow:hidden;text-overflow:ellipsis">${esc(p.pattern)}</td>
     <td>${esc(p.mask_type)}</td>
-    <td>${p.score}</td>
-    <td><span class="chip chip-${p.action.toLowerCase()}">${p.action}</span></td>
-    <td><button class="btn btn-sm btn-danger" onclick="deletePattern(${i})">Del</button></td>
+    <td>${esc(String(p.score))}</td>
+    <td><span class="chip chip-${esc(String(p.action).toLowerCase())}">${esc(p.action)}</span></td>
+    <td><button class="btn btn-sm btn-danger" onclick="deletePattern(${Number(i)})">Del</button></td>
   </tr>`).join('');
 }
 
@@ -380,7 +383,7 @@ async function loadAllowlist(){
   empty.style.display='none';
   body.innerHTML=r.items.map(v=>`<tr>
     <td style="font-family:monospace">${esc(v)}</td>
-    <td><button class="btn btn-sm btn-danger" onclick="deleteAllow('${esc(v)}')">Del</button></td>
+    <td><button class="btn btn-sm btn-danger" data-val="${esc(v)}" onclick="deleteAllow(this.dataset.val)">Del</button></td>
   </tr>`).join('');
 }
 

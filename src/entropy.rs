@@ -36,6 +36,16 @@ fn is_high_entropy(token: &str, threshold: f32) -> bool {
     if token.len() < MIN_TOKEN_LEN {
         return false;
     }
+    if token.starts_with("[masked:") || (token.starts_with("[[") && token.ends_with("]]")) {
+        return false;
+    }
+    // Skip hex-only git SHAs / digests and UUIDs so coding agents are not disrupted.
+    if token.len() >= 32 && token.chars().all(|c| c.is_ascii_hexdigit()) {
+        return false;
+    }
+    if is_uuid_like(token) {
+        return false;
+    }
     // Skip tokens that are clearly not secrets
     if token.chars().all(|c| c.is_ascii_lowercase() || c == ' ') {
         return false; // plain english words
@@ -46,9 +56,31 @@ fn is_high_entropy(token: &str, threshold: f32) -> bool {
     shannon_entropy(token.as_bytes()) >= threshold
 }
 
+fn is_uuid_like(s: &str) -> bool {
+    let bytes = s.as_bytes();
+    bytes.len() == 36
+        && bytes[8] == b'-'
+        && bytes[13] == b'-'
+        && bytes[18] == b'-'
+        && bytes[23] == b'-'
+        && bytes
+            .iter()
+            .enumerate()
+            .all(|(i, &b)| matches!(i, 8 | 13 | 18 | 23) || b.is_ascii_hexdigit())
+}
+
 /// Scan text for high-entropy tokens and mask them.
 /// Tokens are split by whitespace, `=`, `:`, `"`, `'`, and common delimiters.
 pub fn mask_high_entropy(text: &str, threshold: f32) -> (String, u32) {
+    mask_high_entropy_with_allowlist(text, threshold, &[])
+}
+
+/// Scan text for high-entropy tokens while honoring an allowlist.
+pub fn mask_high_entropy_with_allowlist(
+    text: &str,
+    threshold: f32,
+    allowlist: &[String],
+) -> (String, u32) {
     let mut result = text.to_string();
     let mut count = 0u32;
 
@@ -59,17 +91,32 @@ pub fn mask_high_entropy(text: &str, threshold: f32) -> (String, u32) {
 
     while i < bytes.len() {
         // Skip whitespace and common delimiters
-        if bytes[i].is_ascii_whitespace() || matches!(bytes[i], b'=' | b':' | b'"' | b'\'' | b',' | b';' | b'(' | b')' | b'{' | b'}' | b'[' | b']') {
+        if bytes[i].is_ascii_whitespace()
+            || matches!(
+                bytes[i],
+                b'=' | b':' | b'"' | b'\'' | b',' | b';' | b'(' | b')' | b'{' | b'}' | b'[' | b']'
+            )
+        {
             i += 1;
             continue;
         }
 
         // Collect token
         let start = i;
-        while i < bytes.len() && !bytes[i].is_ascii_whitespace() && !matches!(bytes[i], b'=' | b':' | b'"' | b'\'' | b',' | b';' | b'(' | b')' | b'{' | b'}' | b'[' | b']') {
+        while i < bytes.len()
+            && !bytes[i].is_ascii_whitespace()
+            && !matches!(
+                bytes[i],
+                b'=' | b':' | b'"' | b'\'' | b',' | b';' | b'(' | b')' | b'{' | b'}' | b'[' | b']'
+            )
+        {
             i += 1;
         }
         let token = &text[start..i];
+
+        if allowlist.iter().any(|a| a == token) {
+            continue;
+        }
 
         if is_high_entropy(token, threshold) {
             replacements.push((start, i));
@@ -131,6 +178,16 @@ mod tests {
     fn mask_high_entropy_ignores_short_tokens() {
         let text = "short aB3k normal";
         let (masked, count) = mask_high_entropy(text, DEFAULT_ENTROPY_THRESHOLD);
+        assert_eq!(count, 0);
+        assert_eq!(masked, text);
+    }
+
+    #[test]
+    fn mask_high_entropy_ignores_git_sha_and_uuid() {
+        let sha = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
+        let uuid = "550e8400-e29b-41d4-a716-446655440000";
+        let text = format!("commit {} id {}", sha, uuid);
+        let (masked, count) = mask_high_entropy(&text, DEFAULT_ENTROPY_THRESHOLD);
         assert_eq!(count, 0);
         assert_eq!(masked, text);
     }

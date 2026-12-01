@@ -4,7 +4,10 @@ use axum::body::Body;
 use axum::http::{Request, StatusCode};
 use axum::Router;
 use httpmock::prelude::*;
-use maskforai::config::{Config, FilterLogLevel, PatternsConfig, ProviderType};
+use maskforai::config::{
+    Config, FilterLogLevel, PatternsConfig, ProviderType, WhistledownPatternDef,
+    DEFAULT_MAX_BODY_BYTES,
+};
 use maskforai::proxy::{proxy_handler, ProxyState};
 use tower::ServiceExt;
 
@@ -25,6 +28,7 @@ fn test_config(upstream_url: String) -> Config {
         dry_run: false,
         web_port: 0,
         http1_only: false,
+        max_body_bytes: DEFAULT_MAX_BODY_BYTES,
     }
 }
 
@@ -364,11 +368,22 @@ async fn proxy_whistledown_masks_brands_in_identifiers() {
 
     let mut config = test_config(mock_server.base_url());
     config.whistledown = true;
+    config.custom_patterns = PatternsConfig {
+        whistledown_pattern: vec![
+            WhistledownPatternDef {
+                regex: r"(?i)acme".to_string(),
+                entity_type: "BRAND".to_string(),
+            },
+            WhistledownPatternDef {
+                regex: r"(?i)contoso".to_string(),
+                entity_type: "BRAND".to_string(),
+            },
+        ],
+        ..Default::default()
+    };
     let state = ProxyState::new(config);
 
-    let app = Router::new()
-        .fallback(proxy_handler)
-        .with_state(state);
+    let app = Router::new().fallback(proxy_handler).with_state(state);
 
     let body = r#"{"model":"claude-3-5-sonnet","messages":[{"role":"user","content":"Use AcmePlatform and contoso_utils"}]}"#;
 
@@ -406,7 +421,8 @@ async fn proxy_whistledown_openai_chat_completions() {
 
     let app = Router::new().fallback(proxy_handler).with_state(state);
 
-    let body = r#"{"model":"gpt-4o","messages":[{"role":"user","content":"Email user@secret.com"}]}"#;
+    let body =
+        r#"{"model":"gpt-4o","messages":[{"role":"user","content":"Email user@secret.com"}]}"#;
 
     let req = Request::builder()
         .method("POST")

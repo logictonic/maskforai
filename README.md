@@ -1,6 +1,6 @@
 # MaskForAI
 
-Local HTTP proxy that masks sensitive data (API keys, passwords, PII) in Claude Code / OpenAI-compatible requests before forwarding to provider upstreams or relays.
+Local HTTP/WebSocket proxy that masks sensitive data (API keys, passwords, PII) in Claude Code, OpenAI/Codex, and Antigravity (`agy` / Gemini API) requests before forwarding to provider upstreams or relays.
 
 ## Install
 
@@ -26,8 +26,9 @@ The installer will:
 ## Architecture
 
 ```
-[Claude client] --HTTP--> [MaskForAI :8432] --HTTPS--> [Claude relay/upstream]
-[OpenAI client] --HTTP--> [MaskForAI :8434] --HTTPS--> [OpenAI relay/upstream]
+[Claude client]       --HTTP-->    [MaskForAI :8432] --HTTPS--> [Claude relay/upstream]
+[OpenAI/Codex client] --HTTP/WS--> [MaskForAI :8434] --HTTPS/WSS--> [OpenAI relay/upstream]
+[AGY/Gemini client]   --HTTP-->    [MaskForAI :8435] --HTTPS--> [generativelanguage.googleapis.com]
 ```
 
 One `maskforai` process can expose multiple local ports, one per provider. Each listener has its own upstream URL and provider behavior profile.
@@ -48,11 +49,19 @@ type = "openai"
 bind = "127.0.0.1"
 port = 8434
 upstream_url = "https://api.openai.com"
+
+[providers.gemini]
+type = "gemini"
+bind = "127.0.0.1"
+port = 8435
+upstream_url = "https://generativelanguage.googleapis.com"
 ```
 
 Supported provider types today:
-- `claude`
-- `openai`
+- `claude` (Messages API + `count_tokens`, including `tool_use`, `tool_result`, `thinking`)
+- `openai` (Chat Completions + Responses HTTP/WebSocket, including `tool_calls`)
+- `gemini` (Gemini `generateContent`, `streamGenerateContent?alt=sse`, `countTokens`, and `/interactions` — see [docs/AGY_Setup.md](docs/AGY_Setup.md))
+- `compatible` (legacy fallback matching Claude, OpenAI, and Gemini paths)
 
 If `providers.toml` is missing, MaskForAI falls back to legacy single-provider mode using `MASKFORAI_PORT`, `MASKFORAI_BIND`, and `MASKFORAI_UPSTREAM`.
 
@@ -83,6 +92,15 @@ base_url = "http://127.0.0.1:8434"
 wire_api = "responses"
 requires_openai_auth = true
 env_key = "OPENAI_API_KEY"
+```
+
+## Usage with Antigravity (`agy` / Gemini API)
+
+See [docs/AGY_Setup.md](docs/AGY_Setup.md) for full configuration and the OAuth vs `GEMINI_API_KEY` security boundary. Quick start in API key mode (`"modelProvider": "gemini"` in `~/.gemini/antigravity-cli/settings.json`):
+
+```bash
+export GOOGLE_GEMINI_BASE_URL=http://127.0.0.1:8435
+export GEMINI_API_KEY=<your-gemini-api-key>
 ```
 
 ## Build
@@ -141,6 +159,8 @@ Set `MASKFORAI_WEB_PORT=0` to disable the web UI.
 | `MASKFORAI_MIN_SCORE` | 0.0 | Minimum confidence score (0.0–1.0) |
 | `MASKFORAI_ALLOWLIST` | | Comma-separated values to never mask |
 | `MASKFORAI_AUDIT_LOG` | false | Log SHA256 hashes of masked values |
+| `MASKFORAI_MAX_BODY_BYTES` | 16777216 | Maximum request body / WS frame size in bytes (16 MiB) |
+| `MASKFORAI_WEB_TOKEN` | | Optional Bearer token required for Web UI `/api/*` and `/ws/logs` |
 
 ### Filter logging
 
@@ -156,15 +176,17 @@ Use `RUST_LOG=maskforai=info` (or `debug` for detailed) to see filter logs.
 
 - **75+ regex patterns**: API keys (Anthropic, OpenAI, GitHub, AWS, Stripe, etc.), PEM keys, DB connections, JWT/Bearer tokens, PII (email, phone, SSN, credit card, IP, MAC)
 - **Sensitivity levels**: Low (secrets only), Medium (+ PII), High (+ context-dependent), Paranoid (+ entropy detection)
-- **Whistledown**: Reversible masking — PII replaced with `[[TYPE_N]]` tokens, restored in responses
-- **SSE streaming**: Real-time demasking for Server-Sent Events with overlap buffer
+- **Whistledown**: Reversible masking — PII replaced with `[[TYPE_N]]` tokens, restored with JSON-safe escaping in responses
+- **SSE & WebSocket streaming**: Real-time demasking for Server-Sent Events (UTF-8 boundary safe + split-token guard) and OpenAI Responses WebSocket frames (`permessage-deflate` stripped)
+- **Tool-block masking**: Masks Claude `tool_use`/`tool_result`/`thinking` (preserving `signature`), OpenAI `tool_calls`, and Gemini `functionCall`/`functionResponse`/`text/*` `inlineData` (preserving `thoughtSignature`)
+- **Hardened Web UI**: Loopback `Host` validation (anti-DNS-rebinding), `Origin`/`Sec-Fetch-Site` CSRF guard, optional `MASKFORAI_WEB_TOKEN` Bearer auth, HTML-escaped UI
+- **Proxy safety**: Redirects disabled (`Policy::none()`), `X-Forwarded-*` stripped, `?key=`/`?token=` query params redacted in logs, `Accept-Encoding` stripped when Whistledown is active
 - **Encrypted vault**: AES-256-GCM + Argon2id for secure mapping storage
-- **Fake generation**: Format-matching fakes (Luhn-valid cards, valid SSN format, etc.)
-- **Entropy detection**: Shannon entropy-based high-entropy secret detection
+- **Entropy detection**: Shannon entropy-based high-entropy secret detection (`paranoid` mode, skipping git SHAs and UUIDs)
 - **Dry-run mode**: Log detections without modifying traffic
 - **Web UI**: Built-in dashboard for configuration and monitoring
-- **Multi-provider listeners**: One process can serve Claude and OpenAI-compatible traffic on different local ports
-- **Custom patterns**: Add your own regex patterns via TOML config
+- **Multi-provider listeners**: One process can serve Claude, OpenAI/Codex, and Gemini/AGY traffic on different local ports
+- **Custom patterns**: Add your own regex patterns via TOML config (`mask`, `block`, or `observe` actions)
 
 Format: `[masked:type]****` so the AI knows data was redacted.
 
@@ -180,8 +202,6 @@ The proxy runs over HTTP by default. For HTTPS:
 ```bash
 cargo test
 ```
-
-143 tests (136 unit + 7 integration).
 
 ## License
 

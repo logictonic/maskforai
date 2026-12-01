@@ -202,6 +202,12 @@ MASKFORAI_ALLOWLIST=test@example.com,user@example.com,admin@example.com
 # Whistledown: reversible masking with numbered tokens (default: on)
 # When enabled, PII is replaced with [[TYPE_N]] tokens and restored in responses
 MASKFORAI_WHISTLEDOWN=true
+
+# Max incoming request body / WebSocket frame size in bytes (default: 16 MiB)
+# MASKFORAI_MAX_BODY_BYTES=16777216
+
+# Optional Bearer token protecting the Web UI API and /ws/logs
+# MASKFORAI_WEB_TOKEN=
 EOF
         echo "==> Created config template: $conf"
         echo "    Edit it to change global defaults if needed"
@@ -226,6 +232,13 @@ type = "openai"
 bind = "127.0.0.1"
 port = 8434
 upstream_url = "https://api.openai.com"
+
+# Optional Antigravity (`agy`) / Gemini API listener (uncomment when using GEMINI_API_KEY mode)
+# [providers.gemini]
+# type = "gemini"
+# bind = "127.0.0.1"
+# port = 8435
+# upstream_url = "https://generativelanguage.googleapis.com"
 EOF
         echo "==> Created providers template: $providers"
         echo "    Edit each provider upstream_url to match your relay/provider base URL"
